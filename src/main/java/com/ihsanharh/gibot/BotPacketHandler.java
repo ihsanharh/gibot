@@ -614,7 +614,9 @@ public class BotPacketHandler implements BedrockPacketHandler {
             this.searchedInCurrentSubcategory = false;
 
             // Checker: Account does not have any gift tokens (form returns only Buy Gifts / ignored buttons)
-            if (info.hasNoGiftTokens()) {
+            boolean hasAnySubcategoryTokens = info.getCategoryTokens().values().stream()
+                    .anyMatch(v -> v != null && v > 0);
+            if (info.hasNoGiftTokens() && !hasAnySubcategoryTokens) {
                 log.warn("[STRICT VALIDATION] Account has no gift tokens! /gift form returned only non-catalog buttons.");
                 outputFailure("Account does not have any gift tokens!");
                 sendModalFormResponse(packet.getFormId(), "null");
@@ -626,7 +628,15 @@ public class BotPacketHandler implements BedrockPacketHandler {
                 log.info("Gifting Main Menu loaded. Token Balance: {} Tokens", info.getTokenBalance());
 
                 crawlQueue.clear();
-                crawlQueue.addAll(info.getSubcategories());
+                boolean hasGeneralTokens = info.getTokenBalance() > 0;
+                for (CatalogManager.SubcategoryButton sub : info.getSubcategories()) {
+                    int subTokens = info.getCategoryTokens().getOrDefault(sub.getName(), 0);
+                    if (hasGeneralTokens || subTokens > 0) {
+                        crawlQueue.add(sub);
+                    } else {
+                        log.info("Skipping sub-menu '{}' during fetch (0 general tokens and 0 category tokens).", sub.getName());
+                    }
+                }
                 totalSubcategoriesToCrawl = crawlQueue.size();
                 completedSubcategories = 0;
                 crawlInProgress = true;

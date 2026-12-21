@@ -40,15 +40,21 @@ import tel.schich.libdatachannel.PeerConnectionConfiguration;
 
 import com.ihsanharh.gibot.nethernet.proxy.NetherNetSocks5Relay;
 import com.ihsanharh.gibot.nethernet.proxy.ProxiedNetherNetClientSignaling;
+import com.ihsanharh.gibot.nethernet.proxy.Socks5HttpConnectBridge;
 import org.cloudburstmc.netty.channel.nethernet.signaling.NetherNetClientSignaling;
 
 import com.google.gson.JsonObject;
+import java.net.Authenticator;
+import java.net.InetAddress;
 import java.net.InetSocketAddress;
+import java.net.PasswordAuthentication;
+import java.net.ProxySelector;
 import java.security.KeyPair;
 import java.net.URI;
 import java.net.URLDecoder;
 import java.nio.charset.StandardCharsets;
 import java.nio.file.Paths;
+import java.util.List;
 import java.util.concurrent.Executors;
 import java.util.concurrent.ScheduledExecutorService;
 import java.util.concurrent.TimeUnit;
@@ -149,20 +155,45 @@ public class GiBot {
         return opts;
     }
 
-    public static void configureHttpProxy(HttpClient httpClient, String proxyUrl) {
+    public record ParsedProxy(
+            ProxyType proxyType,
+            String scheme,
+            String host,
+            int port,
+            String username,
+            String password,
+            String normalizedUrl
+    ) {
+        public boolean isSocks() {
+            return proxyType == ProxyType.SOCKS5 || proxyType == ProxyType.SOCKS4;
+        }
+
+        public String maskedSummary() {
+            String auth = username != null ? (username + (password != null ? ":***@" : "@")) : "";
+            return scheme + "://" + auth + host + ":" + port;
+        }
+    }
+
+    public static ParsedProxy parseProxyUrl(String proxyUrl) {
         if (proxyUrl == null || proxyUrl.isBlank()) {
-            return;
+            return null;
         }
         try {
             String normalized = proxyUrl.trim();
             if (!normalized.contains("://")) {
-                normalized = "http://" + normalized;
+                normalized = "socks5://" + normalized;
             }
             URI uri = URI.create(normalized);
-            String scheme = uri.getScheme() != null ? uri.getScheme().toLowerCase() : "http";
-            ProxyType proxyType = scheme.startsWith("socks") ? ProxyType.SOCKS5 : ProxyType.HTTP;
-            if (scheme.equalsIgnoreCase("socks4")) {
+            String scheme = uri.getScheme() != null ? uri.getScheme().toLowerCase() : "socks5";
+            ProxyType proxyType;
+            if (scheme.equals("http") || scheme.equals("https")) {
+                proxyType = ProxyType.HTTP;
+            } else if (scheme.equals("socks4")) {
                 proxyType = ProxyType.SOCKS4;
+            } else if (scheme.startsWith("socks")) {
+                proxyType = ProxyType.SOCKS5;
+            } else {
+                throw new IllegalArgumentException("Unsupported proxy scheme: " + scheme);
             }
 
             String host = uri.getHost();
@@ -185,17 +216,51 @@ public class GiBot {
                 }
             }
 
-            if (proxyType == ProxyType.HTTP) {
-                ProxyHandler proxyHandler = new ProxyHandler(proxyType, host, port, username, password);
-                httpClient.setProxyHandler(proxyHandler);
-                String maskedAuth = username != null ? (username + (password != null ? ":***@" : "@")) : "";
-                log.info("Configured HTTP proxy for Microsoft Auth: {}://{}{}:{}", scheme, maskedAuth, host, port);
-            } else {
-                log.info("SOCKS proxy detected: SOCKS5 is used for NetherNet WebRTC session (Microsoft Auth connects direct via HTTPS)");
-            }
+            return new ParsedProxy(proxyType, scheme, host, port, username, password, normalized);
+        } catch (IllegalArgumentException e) {
+            throw e;
         } catch (Exception e) {
             log.error("Failed to parse proxy URL '{}': {}", proxyUrl, e.getMessage());
             throw new IllegalArgumentException("Invalid proxy URL: " + proxyUrl, e);
+        }
+    }
+
+    public static void configureHttpProxy(HttpClient httpClient, String proxyUrl) {
+        ParsedProxy parsed = parseProxyUrl(proxyUrl);
+        if (parsed == null) {
+            return;
+        }
+        configureHttpProxy(httpClient, parsed, null);
+    }
+
+    public static void configureHttpProxy(HttpClient httpClient, ParsedProxy parsed, Socks5HttpConnectBridge socks5Bridge) {
+        if (parsed == null) {
+            return;
+        }
+        System.setProperty("jdk.http.auth.tunneling.disabledSchemes", "");
+        System.setProperty("jdk.http.auth.proxying.disabledSchemes", "");
+
+        if (parsed.proxyType() == ProxyType.HTTP) {
+            ProxyHandler proxyHandler = new ProxyHandler(
+                    ProxyType.HTTP,
+                    parsed.host(),
+                    parsed.port(),
+                    parsed.username(),
+                    parsed.password()
+            );
+            httpClient.setProxyHandler(proxyHandler);
+            log.info("Configured HTTP proxy for Microsoft Auth: {}", parsed.maskedSummary());
+        } else if (socks5Bridge != null) {
+            ProxyHandler proxyHandler = new ProxyHandler(
+                    ProxyType.HTTP,
+                    "127.0.0.1",
+                    socks5Bridge.getLocalPort()
+            );
+            httpClient.setProxyHandler(proxyHandler);
+            log.info("Configured HTTP->SOCKS5 bridge (127.0.0.1:{}) for Microsoft Auth via {}",
+                    socks5Bridge.getLocalPort(), parsed.maskedSummary());
+        } else {
+            throw new IllegalStateException("SOCKS proxy requires an active Socks5HttpConnectBridge for Microsoft Auth");
         }
     }
 
@@ -291,10 +356,15 @@ public class GiBot {
         }
 
         if (mode == BotMode.LOGIN) {
+            Socks5HttpConnectBridge loginBridge = null;
             try {
                 HttpClient httpClient = MinecraftAuth.createHttpClient();
                 if (proxyArg != null && !proxyArg.isBlank()) {
-                    configureHttpProxy(httpClient, proxyArg);
+                    ParsedProxy parsedProxy = parseProxyUrl(proxyArg);
+                    if (parsedProxy.isSocks()) {
+                        loginBridge = Socks5HttpConnectBridge.create(parsedProxy.normalizedUrl());
+                    }
+                    configureHttpProxy(httpClient, parsedProxy, loginBridge);
                 }
                 Account account = Account.getOrAuthenticate(httpClient, CODEC.getMinecraftVersion(), Paths.get(authPathArg), jsonOutput);
                 if (jsonOutput) {
@@ -323,6 +393,10 @@ public class GiBot {
                 log.error("Fatal login error in GiBot", e);
                 System.exit(1);
                 return;
+            } finally {
+                if (loginBridge != null) {
+                    loginBridge.close();
+                }
             }
         }
 
@@ -348,29 +422,33 @@ public class GiBot {
         final boolean finalJsonOutput = jsonOutput;
         final Integer finalMaxTokens = maxTokensArg;
         NetherNetSocks5Relay socks5Relay = null;
+        Socks5HttpConnectBridge socks5Bridge = null;
 
         try {
             HttpClient httpClient = MinecraftAuth.createHttpClient();
             PeerConnectionConfiguration peerConfig = PeerConnectionConfiguration.DEFAULT;
-            if (proxyArg != null && !proxyArg.isBlank()) {
-                configureHttpProxy(httpClient, proxyArg);
-                String normalized = proxyArg.trim();
-                if (!normalized.contains("://")) {
-                    normalized = "socks5://" + normalized;
-                }
-                if (normalized.toLowerCase().startsWith("socks5://") || normalized.toLowerCase().startsWith("socks://")) {
+            ParsedProxy parsedProxy = (proxyArg != null && !proxyArg.isBlank()) ? parseProxyUrl(proxyArg) : null;
+            if (parsedProxy != null) {
+                if (parsedProxy.isSocks()) {
                     try {
-                        socks5Relay = NetherNetSocks5Relay.create(normalized);
-                        socks5Relay.setTargetServerAddress(new InetSocketAddress(host, port));
-                        log.info("Initialized NetherNet SOCKS5 UDP relay on 127.0.0.1:{}", socks5Relay.getLocalPort());
+                        socks5Bridge = Socks5HttpConnectBridge.create(parsedProxy.normalizedUrl());
+                        socks5Relay = NetherNetSocks5Relay.create(parsedProxy.normalizedUrl());
+                        socks5Relay.setTargetServerAddress(InetSocketAddress.createUnresolved(host, port));
+                        peerConfig = peerConfig
+                                .withBindAddress(InetAddress.getLoopbackAddress())
+                                .withIceServers(List.of());
+                        log.info("Initialized NetherNet SOCKS5 UDP relay on 127.0.0.1:{} (WebRTC ICE bound to loopback)",
+                                socks5Relay.getLocalPort());
                     } catch (Exception e) {
-                        log.error("Failed to initialize NetherNet SOCKS5 UDP relay for '{}': {}", proxyArg, e.getMessage());
-                        throw new RuntimeException("SOCKS5 proxy relay failed: " + e.getMessage(), e);
+                        log.error("Failed to initialize SOCKS5 proxy bridges for '{}': {}", parsedProxy.maskedSummary(), e.getMessage());
+                        throw new RuntimeException("SOCKS5 proxy initialization failed: " + e.getMessage(), e);
                     }
+                    configureHttpProxy(httpClient, parsedProxy, socks5Bridge);
                 } else {
+                    configureHttpProxy(httpClient, parsedProxy, null);
                     try {
-                        peerConfig = peerConfig.withProxyServer(URI.create(normalized));
-                        log.info("Configured NetherNet native WebRTC proxy: {}", normalized);
+                        peerConfig = peerConfig.withProxyServer(URI.create(parsedProxy.normalizedUrl()));
+                        log.info("Configured NetherNet native WebRTC proxy: {}", parsedProxy.maskedSummary());
                     } catch (Exception e) {
                         log.warn("Failed to set native proxy URI for NetherNet: {}", e.getMessage());
                     }
@@ -378,7 +456,9 @@ public class GiBot {
             }
             Account account = Account.getOrAuthenticate(httpClient, CODEC.getMinecraftVersion(), Paths.get(authPathArg), jsonOutput);
 
-            InetSocketAddress targetAddress = new InetSocketAddress(host, port);
+            InetSocketAddress targetAddress = parsedProxy != null
+                    ? InetSocketAddress.createUnresolved(host, port)
+                    : new InetSocketAddress(host, port);
             NioEventLoopGroup eventLoopGroup = new NioEventLoopGroup();
 
             ClientInfo clientInfo = new ClientInfo(CODEC.getMinecraftVersion(), CODEC.getProtocolVersion(), 8);
@@ -393,12 +473,29 @@ public class GiBot {
             );
 
             final NetherNetSocks5Relay finalRelay = socks5Relay;
+            final Socks5HttpConnectBridge finalBridge = socks5Bridge;
+            final ParsedProxy finalParsedProxy = parsedProxy;
             Supplier<NetherNetClientSignaling> signalingSupplier = () -> {
-                NetherNetHTTPClientSignaling base = new NetherNetHTTPClientSignaling(signalingSettings);
-                if (finalRelay != null) {
-                    return new ProxiedNetherNetClientSignaling(base, finalRelay);
+                if (finalBridge != null) {
+                    ProxySelector bridgeSelector = ProxySelector.of(new InetSocketAddress("127.0.0.1", finalBridge.getLocalPort()));
+                    return new ProxiedNetherNetClientSignaling(signalingSettings, bridgeSelector, null, finalRelay);
                 }
-                return base;
+                if (finalParsedProxy != null) {
+                    ProxySelector httpSelector = ProxySelector.of(new InetSocketAddress(finalParsedProxy.host(), finalParsedProxy.port()));
+                    Authenticator auth = null;
+                    if (finalParsedProxy.username() != null) {
+                        String u = finalParsedProxy.username();
+                        char[] p = (finalParsedProxy.password() != null ? finalParsedProxy.password() : "").toCharArray();
+                        auth = new Authenticator() {
+                            @Override
+                            protected PasswordAuthentication getPasswordAuthentication() {
+                                return new PasswordAuthentication(u, p);
+                            }
+                        };
+                    }
+                    return new ProxiedNetherNetClientSignaling(signalingSettings, httpSelector, auth, null);
+                }
+                return new NetherNetHTTPClientSignaling(signalingSettings);
             };
 
             Bootstrap bootstrap = new Bootstrap()
@@ -466,6 +563,9 @@ public class GiBot {
                     if (finalRelay != null) {
                         finalRelay.close();
                     }
+                    if (finalBridge != null) {
+                        finalBridge.close();
+                    }
                     channel.close().sync();
                     eventLoopGroup.shutdownGracefully().sync();
                 } catch (Exception ignored) {
@@ -477,6 +577,9 @@ public class GiBot {
             processWatchdog.shutdownNow();
             if (socks5Relay != null) {
                 socks5Relay.close();
+            }
+            if (socks5Bridge != null) {
+                socks5Bridge.close();
             }
             log.info("Session closed. GiBot job complete.");
             eventLoopGroup.shutdownGracefully().sync();
@@ -491,6 +594,9 @@ public class GiBot {
         } finally {
             if (socks5Relay != null) {
                 socks5Relay.close();
+            }
+            if (socks5Bridge != null) {
+                socks5Bridge.close();
             }
         }
     }

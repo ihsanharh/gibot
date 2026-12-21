@@ -206,7 +206,6 @@ public class NetherNetSocks5Relay implements Closeable {
                 }
 
                 int len = packet.getLength();
-                byte[] targetIp = target.getAddress().getAddress();
                 int targetPort = target.getPort();
 
                 // SOCKS5 UDP Request Header (RFC 1928 Section 7):
@@ -215,15 +214,33 @@ public class NetherNetSocks5Relay implements Closeable {
                 // +----+------+------+----------+----------+----------+
                 // | 2  |  1   |  1   | Variable |    2     | Variable |
                 // +----+------+------+----------+----------+----------+
-                byte[] outBuf = new byte[10 + len];
-                outBuf[0] = 0; // RSV
-                outBuf[1] = 0; // RSV
-                outBuf[2] = 0; // FRAG (standalone datagram)
-                outBuf[3] = 1; // ATYP IPv4
-                System.arraycopy(targetIp, 0, outBuf, 4, 4);
-                outBuf[8] = (byte) ((targetPort >> 8) & 0xFF);
-                outBuf[9] = (byte) (targetPort & 0xFF);
-                System.arraycopy(packet.getData(), packet.getOffset(), outBuf, 10, len);
+                byte[] outBuf;
+                if (target.isUnresolved() || target.getAddress() == null) {
+                    byte[] hostBytes = target.getHostString().getBytes(StandardCharsets.UTF_8);
+                    outBuf = new byte[4 + 1 + hostBytes.length + 2 + len];
+                    outBuf[0] = 0;
+                    outBuf[1] = 0;
+                    outBuf[2] = 0;
+                    outBuf[3] = 0x03; // ATYP DOMAINNAME (remote DNS resolution on proxy)
+                    outBuf[4] = (byte) hostBytes.length;
+                    System.arraycopy(hostBytes, 0, outBuf, 5, hostBytes.length);
+                    outBuf[5 + hostBytes.length] = (byte) ((targetPort >> 8) & 0xFF);
+                    outBuf[6 + hostBytes.length] = (byte) (targetPort & 0xFF);
+                    System.arraycopy(packet.getData(), packet.getOffset(), outBuf, 7 + hostBytes.length, len);
+                } else {
+                    byte[] targetIp = target.getAddress().getAddress();
+                    byte atyp = targetIp.length == 16 ? (byte) 0x04 : (byte) 0x01;
+                    int headerLen = 4 + targetIp.length + 2;
+                    outBuf = new byte[headerLen + len];
+                    outBuf[0] = 0; // RSV
+                    outBuf[1] = 0; // RSV
+                    outBuf[2] = 0; // FRAG (standalone datagram)
+                    outBuf[3] = atyp;
+                    System.arraycopy(targetIp, 0, outBuf, 4, targetIp.length);
+                    outBuf[4 + targetIp.length] = (byte) ((targetPort >> 8) & 0xFF);
+                    outBuf[5 + targetIp.length] = (byte) (targetPort & 0xFF);
+                    System.arraycopy(packet.getData(), packet.getOffset(), outBuf, headerLen, len);
+                }
 
                 totalBytesSent.addAndGet(outBuf.length);
                 DatagramPacket proxyPacket = new DatagramPacket(outBuf, outBuf.length, proxyRelayAddress);
@@ -309,8 +326,15 @@ public class NetherNetSocks5Relay implements Closeable {
             String remoteIp = tokens[4];
             try {
                 int remotePort = Integer.parseInt(tokens[5]);
-                InetAddress addr = InetAddress.getByName(remoteIp);
-                this.targetServerAddress = new InetSocketAddress(addr, remotePort);
+                byte[] ipv4 = Socks5HttpConnectBridge.parseIpv4Literal(remoteIp);
+                if (ipv4 != null) {
+                    this.targetServerAddress = new InetSocketAddress(InetAddress.getByAddress(ipv4), remotePort);
+                } else if (remoteIp.contains(":")) {
+                    this.targetServerAddress = new InetSocketAddress(InetAddress.getByName(remoteIp), remotePort);
+                } else {
+                    // Preserve domain name without triggering a local DNS lookup
+                    this.targetServerAddress = InetSocketAddress.createUnresolved(remoteIp, remotePort);
+                }
                 log.info("SOCKS5 UDP Relay target set to remote candidate: {}:{}", remoteIp, remotePort);
             } catch (Exception e) {
                 log.warn("Failed to parse candidate endpoint '{}:{}': {}", remoteIp, tokens[5], e.getMessage());

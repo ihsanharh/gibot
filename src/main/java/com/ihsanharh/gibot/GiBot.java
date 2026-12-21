@@ -503,7 +503,7 @@ public class GiBot {
                     .channelFactory(NetherNetChannelFactory.client(signalingSupplier))
                     .option(NetherChannelOption.NETHER_PEER_CONNECTION_CONFIG, peerConfig)
                     .option(NetherChannelOption.NETHER_CLIENT_IDENTITY, clientIdentity)
-                    .option(NetherChannelOption.NETHER_CLIENT_HANDSHAKE_TIMEOUT_MS, 15000)
+                    .option(NetherChannelOption.NETHER_CLIENT_HANDSHAKE_TIMEOUT_MS, 25000)
                     .option(NetherChannelOption.NETHER_CLIENT_MAX_HANDSHAKE_ATTEMPTS, 3)
                     .option(ChannelOption.CONNECT_TIMEOUT_MILLIS, 30000)
                     .handler(new NetherNetBedrockChannelInitializer<BedrockClientSession>() {
@@ -590,6 +590,12 @@ public class GiBot {
                 System.out.println("Failed: " + (e.getMessage() != null ? e.getMessage() : "Fatal connection error"));
             }
             log.error("Fatal error in GiBot", e);
+            if (socks5Relay != null) {
+                socks5Relay.close();
+            }
+            if (socks5Bridge != null) {
+                socks5Bridge.close();
+            }
             System.exit(1);
         } finally {
             if (socks5Relay != null) {
